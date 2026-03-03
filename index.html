@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8" />
+<title>Hand Gesture Stable Ultimate</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<style>
+body{margin:0;overflow:hidden;background:#0b0f14;}
+canvas{position:absolute;top:0;left:0;}
+#video{display:none;}
+</style>
+</head>
+<body>
+
+<video id="video"></video>
+<canvas id="canvas"></canvas>
+
+<script>
+const video=document.getElementById("video");
+const canvas=document.getElementById("canvas");
+const ctx=canvas.getContext("2d");
+
+canvas.width=window.innerWidth;
+canvas.height=window.innerHeight;
+
+/* ================= CONFIG ================= */
+
+const STATE={
+IDLE:0,
+DRAW:1,
+GRAB:2,
+ERASE:3
+};
+
+const CONFIRM_FRAMES=6;
+const CHARGE_TIME=900;
+const PINCH_START=0.07;  // เดิม 0.035
+const PINCH_END=0.09;    // เดิม 0.055
+const SMOOTHING=0.85;
+const MODE_COOLDOWN=200;
+
+/* ================= GLOBAL ================= */
+
+let currentState=STATE.IDLE;
+let gestureBuffer=[];
+let pinchActive=false;
+let chargeStart=0;
+let lastModeChange=0;
+
+let objects=[];
+let currentStroke=null;
+let selected=null;
+let grabOffset={x:0,y:0};
+
+let smoothLandmarks={};
+let eraseRadius=0;
+  
+let currentColor="#00eaff";
+let sparks=[];
+  
+let lastIndex=null;
+  
+let lostFrames=0;
+const LOST_LIMIT=8;
+
+/* ================= UTIL ================= */
+
+function now(){return Date.now();}
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y);}
+function fingerUp(lm,tip,pip){return lm[tip].y<lm[pip].y;}
+
+function onlyIndex(lm){
+return fingerUp(lm,8,6)&&
+!fingerUp(lm,12,10)&&
+!fingerUp(lm,16,14)&&
+!fingerUp(lm,20,18);
+}
+
+/* -------- REAL FIST CHECK -------- */
+
+function isRealFist(lm){
+return (
+lm[8].y > lm[6].y &&
+lm[12].y > lm[10].y &&
+lm[16].y > lm[14].y &&
+lm[20].y > lm[18].y
+);
+}
+
+function toCanvas(lm){
+return {x:(1-lm.x)*canvas.width,y:lm.y*canvas.height};
+}
+
+/* ================= SMOOTH ================= */
+
+function smooth(lm,id){
+
+if(!smoothLandmarks[id]){
+smoothLandmarks[id]=lm.map(p=>({...p}));
+return smoothLandmarks[id];
+}
+
+for(let i=0;i<lm.length;i++){
+smoothLandmarks[id][i].x=
+smoothLandmarks[id][i].x*SMOOTHING+lm[i].x*(1-SMOOTHING);
+
+smoothLandmarks[id][i].y=
+smoothLandmarks[id][i].y*SMOOTHING+lm[i].y*(1-SMOOTHING);
+}
+
+return smoothLandmarks[id];
+}
+
+/* ================= GESTURE (FIXED) ================= */
+
+function detectGesture(lm){
+
+let pinchDist=Math.hypot(
+lm[4].x-lm[8].x,
+lm[4].y-lm[8].y
+);
+
+// ===== ERASE มาก่อน =====
+if(isRealFist(lm)){
+pinchActive=false;
+return STATE.ERASE;
+}
+
+// ===== PINCH RELEASE =====
+if(pinchActive && pinchDist>PINCH_END){
+pinchActive=false;
+return STATE.IDLE;
+}
+
+// ===== PINCH START =====
+if(!pinchActive && pinchDist<PINCH_START){
+pinchActive=true;
+return STATE.GRAB;
+}
+
+if(pinchActive) return STATE.GRAB;
+
+// ===== DRAW =====
+if(onlyIndex(lm)) return STATE.DRAW;
+
+return STATE.IDLE;
+}
+
+function updateState(newGesture){
+
+// ===== ERASE ไม่ต้อง confirm =====
+if(newGesture===STATE.ERASE){
+currentState=STATE.ERASE;
+selected=null;
+currentStroke=null;
+return;
+}
+
+if(now()-lastModeChange<MODE_COOLDOWN)
+return;
+
+gestureBuffer.push(newGesture);
+if(gestureBuffer.length>CONFIRM_FRAMES)
+gestureBuffer.shift();
+
+let stable=gestureBuffer.every(g=>g===newGesture);
+if(!stable) return;
+
+// reset
+if(currentState===STATE.DRAW && newGesture!==STATE.DRAW){
+currentStroke=null;
+}
+if(currentState===STATE.GRAB && newGesture!==STATE.GRAB){
+selected=null;
+}
+
+currentState=newGesture;
+lastModeChange=now();
+}
+
+/* ================= DRAW ================= */
+
+function drawStroke(obj){
+
+if(obj.points.length < 2) return;
+
+ctx.strokeStyle=obj.color||currentColor;
+ctx.lineWidth=10;
+ctx.lineCap="round";
+ctx.lineJoin="round";
+ctx.beginPath();
+
+ctx.moveTo(obj.points[0].x,obj.points[0].y);
+
+if(obj.points.length < 4){
+for(let i=1;i<obj.points.length;i++){
+ctx.lineTo(obj.points[i].x,obj.points[i].y);
+}
+ctx.stroke();
+return;
+}
+
+for(let i=1;i<obj.points.length-2;i++){
+
+let p0=obj.points[i-1];
+let p1=obj.points[i];
+let p2=obj.points[i+1];
+let p3=obj.points[i+2];
+
+for(let t=0;t<=1;t+=0.5){
+
+let tt=t*t;
+let ttt=tt*t;
+
+let x=0.5*((2*p1.x)+(-p0.x+p2.x)*t+
+(2*p0.x-5*p1.x+4*p2.x-p3.x)*tt+
+(-p0.x+3*p1.x-3*p2.x+p3.x)*ttt);
+
+let y=0.5*((2*p1.y)+(-p0.y+p2.y)*t+
+(2*p0.y-5*p1.y+4*p2.y-p3.y)*tt+
+(-p0.y+3*p1.y-3*p2.y+p3.y)*ttt);
+
+ctx.lineTo(x,y);
+}
+}
+
+ctx.stroke();
+}
+  
+function spawnSpark(x,y){
+for(let i=0;i<12;i++){
+sparks.push({
+x:x,
+y:y,
+vx:(Math.random()-0.5)*6,
+vy:(Math.random()-1.2)*6,
+life:30+Math.random()*20
+});
+}
+}
+
+function updateSparks(){
+for(let s of sparks){
+s.x+=s.vx;
+s.y+=s.vy;
+s.vy+=0.2;
+s.life--;
+}
+sparks=sparks.filter(s=>s.life>0);
+}
+
+function drawSparks(){
+for(let s of sparks){
+ctx.fillStyle="orange";
+ctx.beginPath();
+ctx.arc(s.x,s.y,2,0,Math.PI*2);
+ctx.fill();
+}
+}
+
+function drawAll(){
+ctx.clearRect(0,0,canvas.width,canvas.height);
+for(const o of objects) drawStroke(o);
+}
+
+/* ================= ERASE ================= */
+
+function eraseAt(point,radius){
+let newObjects=[];
+for(const obj of objects){
+let seg=[];
+let current=[];
+for(const p of obj.points){
+if(dist(p,point)>radius){
+current.push(p);
+}else{
+if(current.length>1) seg.push({points:[...current]});
+current=[];
+}
+}
+if(current.length>1) seg.push({points:[...current]});
+newObjects.push(...seg);
+}
+objects=newObjects;
+}
+
+/* ================= HAND DRAW ================= */
+
+function drawHand(lm){
+const c=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+[5,9],[9,10],[10,11],[11,12],
+[9,13],[13,14],[14,15],[15,16],
+[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+ctx.strokeStyle="#00ff88";
+ctx.lineWidth=2;
+
+for(const e of c){
+let p1=toCanvas(lm[e[0]]);
+let p2=toCanvas(lm[e[1]]);
+ctx.beginPath();
+ctx.moveTo(p1.x,p1.y);
+ctx.lineTo(p2.x,p2.y);
+ctx.stroke();
+}
+}
+
+/* ================= MAIN ================= */
+
+const hands=new Hands({
+locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+
+hands.setOptions({
+maxNumHands:2,
+modelComplexity:0,
+minDetectionConfidence:0.5,
+minTrackingConfidence:0.9
+});
+
+hands.onResults(res=>{
+
+drawAll();
+  updateSparks();
+drawSparks();
+
+if(!res.multiHandLandmarks.length){
+
+lostFrames++;
+
+if(lostFrames>LOST_LIMIT){
+currentState=STATE.IDLE;
+gestureBuffer=[];
+pinchActive=false;
+selected=null;
+}
+
+return;
+}
+
+lostFrames=0;
+
+let rightHand=null;
+let leftHand=null;
+
+for(let i=0;i<res.multiHandLandmarks.length;i++){
+let handed=res.multiHandedness[i].label;
+let sm=smooth(res.multiHandLandmarks[i],i);
+
+if(handed==="Right") rightHand=sm;
+if(handed==="Left") leftHand=sm;
+
+drawHand(sm);
+}
+
+// เปลี่ยนเป็นใช้มือซ้ายเป็นหลัก
+if(!leftHand) return;
+
+let gesture=detectGesture(leftHand);
+updateState(gesture);
+
+let index=toCanvas(leftHand[8]);
+let wrist=toCanvas(leftHand[0]);
+let middle=toCanvas(leftHand[12]);
+  
+if(rightHand){
+let thumb=rightHand[4];
+let indexL=rightHand[8];
+
+let d=Math.hypot(
+thumb.x-indexL.x,
+thumb.y-indexL.y
+);
+
+// map ระยะ -> hue
+let hue=Math.min(Math.max((d-0.02)*800,0),360);
+currentColor=`hsl(${hue},100%,50%)`;
+
+// preview สี
+let pos=toCanvas(indexL);
+ctx.fillStyle=currentColor;
+ctx.beginPath();
+ctx.arc(pos.x,pos.y,30,0,Math.PI*2);
+ctx.fill();
+}
+
+switch(currentState){
+
+case STATE.DRAW:
+if(!currentStroke){
+currentStroke={points:[],color:currentColor};
+objects.push(currentStroke);
+}
+if(!lastIndex){
+lastIndex=index;
+}
+
+let dx=index.x-lastIndex.x;
+let dy=index.y-lastIndex.y;
+
+let filtered={
+x:lastIndex.x + dx*0.4,
+y:lastIndex.y + dy*0.4
+};
+
+currentStroke.points.push(filtered);
+lastIndex=filtered;
+//  spawnSpark(index.x,index.y);
+break;
+
+/* ---------- CHARGE ---------- */
+
+case STATE.CHARGE:{
+let progress=Math.min(
+(now()-chargeStart)/CHARGE_TIME,
+1
+);
+
+ctx.strokeStyle="#ffaa00";
+ctx.lineWidth=5;
+ctx.beginPath();
+ctx.arc(index.x,index.y,35,
+-Math.PI/2,
+(-Math.PI/2)+(Math.PI*2*progress));
+ctx.shadowBlur=20;
+ctx.shadowColor=obj.color||currentColor;
+ctx.stroke();
+ctx.shadowBlur=0;
+
+ctx.fillStyle="#ffaa00";
+ctx.textAlign="center";
+ctx.fillText(
+"CHARGING "+Math.floor(progress*100)+"%",
+index.x,index.y-45
+);
+
+if(progress>=1)
+currentState=STATE.READY;
+
+break;
+}
+
+/* ---------- READY ---------- */
+
+case STATE.READY:
+
+ctx.strokeStyle="#00ff00";
+ctx.lineWidth=4;
+ctx.beginPath();
+ctx.arc(index.x,index.y,35,0,Math.PI*2);
+ctx.stroke();
+
+ctx.fillStyle="#00ff00";
+ctx.fillText("READY",index.x,index.y-45);
+
+// เข้า GRAB ถ้ายัง pinch ค้างอยู่
+if(pinchActive)
+currentState=STATE.GRAB;
+
+break;
+
+/* ---------- GRAB ---------- */
+
+case STATE.GRAB:
+
+ctx.strokeStyle="#00ffff";
+ctx.beginPath();
+ctx.arc(index.x,index.y,35,0,Math.PI*2);
+ctx.stroke();
+
+ctx.fillStyle="#00ffff";
+ctx.fillText("GRABBED",index.x,index.y-45);
+
+if(!selected){
+selected=objects.find(o=>
+o.points.some(p=>dist(p,index)<25)
+);
+if(selected){
+grabOffset.x=index.x-selected.points[0].x;
+grabOffset.y=index.y-selected.points[0].y;
+}
+}else{
+let dx=index.x-grabOffset.x-selected.points[0].x;
+let dy=index.y-grabOffset.y-selected.points[0].y;
+for(const p of selected.points){
+p.x+=dx;p.y+=dy;
+}
+}
+
+if(!pinchActive){
+currentState=STATE.IDLE;
+selected=null;
+}
+
+break;
+
+/* ---------- ERASE ---------- */
+
+case STATE.ERASE:
+
+let palmSize=dist(wrist,middle);
+eraseRadius=eraseRadius*0.8 + palmSize*0.2;
+
+ctx.strokeStyle="red";
+ctx.beginPath();
+ctx.arc(index.x,index.y,eraseRadius,0,Math.PI*2);
+ctx.stroke();
+
+eraseAt(index,eraseRadius);
+break;
+
+case STATE.IDLE:
+currentStroke=null;
+selected=null;
+lastIndex=null;
+break;
+}
+});
+
+const camera=new Camera(video,{
+onFrame:async()=>{await hands.send({image:video});},
+width:640,height:480
+});
+
+camera.start();
+</script>
+</body>
+</html>
